@@ -1,6 +1,10 @@
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
+const path = require('path');
+const os = require('os');
+const { exec } = require('child_process');
+const fs = require('fs');
 
 const app = express();
 const server = http.createServer(app);
@@ -11,26 +15,114 @@ const io = new Server(server, {
   }
 });
 
-const rooms = {}; // roomId -> { players: [], queue: [], gameActive: false, playerCount: 1 }
+const PORT = process.env.PORT || 3000;
 
-// Health check endpoint
-app.get('/', (req, res) => {
-  res.send('Neon Ninja Socket.IO backend is running!');
+// Start Cloudflare Tunnel automatically if cloudflared.exe exists and we are on Windows
+const cloudflaredPath = path.join(__dirname, 'cloudflared.exe');
+let tunnelURL = null;
+let tunnelProcess = null;
+
+if (process.platform === 'win32' && fs.existsSync(cloudflaredPath)) {
+  console.log('Detected cloudflared.exe. Launching Cloudflare Tunnel...');
+  tunnelProcess = exec(`"${cloudflaredPath}" tunnel --url http://localhost:${PORT}`);
+
+  tunnelProcess.stderr.on('data', (data) => {
+    const output = data.toString();
+    const match = output.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
+    if (match && !tunnelURL) {
+      tunnelURL = match[0];
+      console.log(`\n======================================================`);
+      console.log(`Cloudflare Tunnel active!`);
+      console.log(`Tunnel URL (HTTPS): ${tunnelURL}`);
+      console.log(`======================================================\n`);
+      
+      // Notify any connected laptop display
+      io.emit('tunnel-status', { connectionURL: tunnelURL });
+    }
+  });
+
+  tunnelProcess.on('close', (code) => {
+    console.log(`Cloudflare Tunnel process exited with code ${code}`);
+    tunnelURL = null;
+  });
+}
+
+// Clean up tunnel on exit
+process.on('SIGINT', () => {
+  if (tunnelProcess) {
+    console.log('Killing Cloudflare Tunnel...');
+    tunnelProcess.kill();
+  }
+  process.exit();
 });
+
+process.on('SIGTERM', () => {
+  if (tunnelProcess) {
+    console.log('Killing Cloudflare Tunnel...');
+    tunnelProcess.kill();
+  }
+  process.exit();
+});
+
+// Serve static files from the 'public' directory
+app.use(express.static(path.join(__dirname, 'public')));
+
+// Fallback to index.html for main route
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
+
+// Fallback to controller.html for controller route
+app.get('/controller', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'controller.html'));
+});
+
+// Serves the standalone game canvas page
+app.get('/game', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'game.html'));
+});
+
+// Helper function to find the local IP address on the network
+function getLocalIPAddress() {
+  const interfaces = os.networkInterfaces();
+  for (const interfaceName in interfaces) {
+    const networkInterface = interfaces[interfaceName];
+    for (const ipInfo of networkInterface) {
+      if (ipInfo.family === 'IPv4' && !ipInfo.internal) {
+        return ipInfo.address;
+      }
+    }
+  }
+  return 'localhost';
+}
+
+let activeRoomId = null;
+const rooms = {}; // roomId -> { players: [], queue: [], gameActive: false }
 
 io.on('connection', (socket) => {
   console.log(`Socket connected: ${socket.id}`);
 
   // Create or join a room (from Laptop)
   socket.on('create-room', (roomId) => {
-    const targetRoomId = roomId || 'default';
+    let targetRoomId = roomId;
+    if (!targetRoomId && activeRoomId) {
+      targetRoomId = activeRoomId;
+    }
+    if (!targetRoomId) {
+      targetRoomId = 'default';
+    }
     socket.join(targetRoomId);
-    
-    rooms[targetRoomId] = rooms[targetRoomId] || { players: [], queue: [], gameActive: false, playerCount: 1 };
-    console.log(`Game Display created/joined room: ${targetRoomId}`);
+    activeRoomId = targetRoomId;
+    rooms[targetRoomId] = rooms[targetRoomId] || { players: [], queue: [], gameActive: false };
+    const currentIP = getLocalIPAddress();
+    const connectionURL = tunnelURL ? tunnelURL : `http://${currentIP}:${PORT}`;
+    console.log(`Game Display created/joined room: ${targetRoomId}. Active room set to: ${activeRoomId}`);
     
     // Notify the game display of the final assigned room code
     socket.emit('room-connected', { roomId: targetRoomId });
+
+    // Send IP and server connection info to the laptop display
+    socket.emit('server-info', { localIP: currentIP, port: PORT, connectionURL });
 
     // Sync any existing players in case of page reload
     socket.emit('lobby-update', { 
@@ -46,7 +138,11 @@ io.on('connection', (socket) => {
   });
 
   socket.on('join-room', (roomId) => {
-    const targetRoom = roomId || 'default';
+    let targetRoom = roomId;
+    if (activeRoomId && activeRoomId !== roomId) {
+      console.log(`Controller requested room ${roomId}, but active game room is ${activeRoomId}. Auto-routing to active room.`);
+      targetRoom = activeRoomId;
+    }
     socket.join(targetRoom);
     console.log(`Controller connected to room: ${targetRoom}`);
     // Inform the controller of the actual room it joined
@@ -76,7 +172,7 @@ io.on('connection', (socket) => {
       r.players.push(newPlayer);
       
       console.log(`Player '${playerName}' joined room ${roomId} as slot ${slot}`);
-      socket.emit('join-result', { status: 'joined', slot, playerName, playerCount: r.playerCount || 1 });
+      socket.emit('join-result', { status: 'joined', slot, playerName });
       
       // If game is active, transition controller to active screen immediately
       if (r.gameActive) {
@@ -90,8 +186,10 @@ io.on('connection', (socket) => {
         playerCount: r.playerCount || 1
       });
     } else {
-      // Queue the player in the waiting room
-      r.queue.push({ socketId: socket.id, name: playerName });
+      // Lobby full, send to waiting queue
+      const queuedPlayer = { socketId: socket.id, name: playerName };
+      r.queue.push(queuedPlayer);
+      
       const pos = r.queue.length;
       console.log(`Player '${playerName}' queued in room ${roomId} at position ${pos}`);
       socket.emit('join-result', { status: 'waiting', position: pos, playerName });
@@ -142,7 +240,7 @@ io.on('connection', (socket) => {
     // Check if ready conditions are met to start the game
     const pc = r.playerCount || 1;
     if (pc === 1) {
-      if (r.players.length >= 1 && r.players.some(p => p.ready)) {
+      if (r.players.length >= 1 && r.players[0].ready) {
         r.gameActive = true;
         console.log(`1-Player start condition met. Starting game in room ${roomId}...`);
         io.to(roomId).emit('game-started');
@@ -251,8 +349,7 @@ io.on('connection', (socket) => {
             io.to(nextPlayer.socketId).emit('join-result', { 
               status: 'promoted', 
               slot: nextPlayer.slot, 
-              playerName: nextPlayer.name,
-              playerCount: r.playerCount || 1
+              playerName: nextPlayer.name 
             });
 
             // Recalculate waiting positions for remaining queued players
@@ -305,7 +402,11 @@ io.on('connection', (socket) => {
   });
 });
 
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
+server.listen(PORT, '0.0.0.0', () => {
+  const startupIP = getLocalIPAddress();
+  console.log(`\n======================================================`);
+  console.log(`Fruit Ninja local HTTP server is running!`);
+  console.log(`Laptop Game Display URL: http://localhost:${PORT}`);
+  console.log(`WiFi address (phone controller): http://${startupIP}:${PORT}/controller`);
+  console.log(`======================================================\n`);
 });
